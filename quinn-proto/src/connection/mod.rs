@@ -1537,18 +1537,28 @@ impl Connection {
 
         if new_largest && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
-                Duration::from_micros(0)
+                Some(Duration::from_micros(0))
             } else {
-                cmp::min(
-                    self.ack_frequency.peer_max_ack_delay,
-                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
-                )
+                let reported_delay =
+                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0);
+                (!self.skips_rtt_sample(reported_delay))
+                    .then(|| cmp::min(self.ack_frequency.peer_max_ack_delay, reported_delay))
             };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
-            if self.path.first_packet_after_rtt_sample.is_none() {
-                self.path.first_packet_after_rtt_sample =
-                    Some((space, self.spaces[space].next_packet_number));
+            match ack_delay {
+                Some(ack_delay) => {
+                    let rtt =
+                        now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
+                    self.path.rtt.update(ack_delay, rtt);
+                    self.path.skipped_last_rtt_sample = false;
+                    if self.path.first_packet_after_rtt_sample.is_none() {
+                        self.path.first_packet_after_rtt_sample =
+                            Some((space, self.spaces[space].next_packet_number));
+                    }
+                }
+                None => {
+                    self.path.skipped_last_rtt_sample = true;
+                    self.stats.path.rtt_samples_skipped += 1;
+                }
             }
         }
 
@@ -1923,6 +1933,22 @@ impl Connection {
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
         };
         self.path.rtt.pto_base() + max_ack_delay
+    }
+
+    /// Whether to leave a Data space RTT sample out because the peer held its ACK across an
+    /// outage (see [`TransportConfig::skip_rtt_samples_with_long_ack_delay`])
+    ///
+    /// RFC 9002 §5.3 folds ACK delay beyond `max_ack_delay` into the RTT estimate, as path delay.
+    /// A delay beyond `max_ack_delay` plus a whole probe timeout means our probe timer for that
+    /// packet fired before the peer even sent the ACK: the probe timeout already handled that
+    /// wait, and counting it as round trip time would only push back the next recovery. Peers
+    /// report a little over their limit whenever their ACK timer fires late, so the limit alone
+    /// would also drop ordinary samples. A sample is never skipped right after a skipped one, so
+    /// a peer that always reports long delays still updates the estimate on every second sample.
+    fn skips_rtt_sample(&self, reported_delay: Duration) -> bool {
+        self.config.skip_rtt_samples_with_long_ack_delay
+            && !self.path.skipped_last_rtt_sample
+            && reported_delay > self.ack_frequency.peer_max_ack_delay + self.pto(SpaceId::Data)
     }
 
     fn on_packet_authenticated(

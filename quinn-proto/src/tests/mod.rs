@@ -4386,3 +4386,112 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+/// The server's smoothed RTT before and after `cuts` rounds in which both directions were cut for
+/// two seconds while the client held its ACK of a server ping, and how many RTT samples the
+/// server skipped. Between cuts only the held ACK and the server's answer get through, so every
+/// sample the server takes after the handshake comes from a held ACK.
+fn server_rtt_across_cuts(skip_long_ack_delay: bool, cuts: usize) -> (Duration, Duration, u64) {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.skip_rtt_samples_with_long_ack_delay(skip_long_ack_delay);
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let before = pair.server_conn_mut(server_ch).stats().path.rtt;
+
+    for _ in 0..cuts {
+        // The client receives a server ping, then every packet either way is lost for two
+        // seconds.
+        pair.server_conn_mut(server_ch).ping();
+        pair.drive_server();
+        pair.drive_client();
+        let cut = pair.time;
+        while pair.time - cut < Duration::from_secs(2) {
+            pair.server.inbound.clear();
+            pair.drive_server();
+            pair.client.inbound.clear();
+            pair.drive_client();
+            match min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                Some(t) => pair.time = pair.time.max(t),
+                None => break,
+            }
+        }
+        assert!(pair.time - cut >= Duration::from_secs(2));
+        pair.server.inbound.clear();
+        pair.client.inbound.clear();
+
+        // The path is back for one exchange: the client's next packet carries the ACK it has
+        // been holding, and the server answers. Nothing else gets through before the next cut.
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+        pair.drive_server();
+    }
+    let stats = pair.server_conn_mut(server_ch).stats();
+    (before, stats.path.rtt, stats.path.rtt_samples_skipped)
+}
+
+#[test]
+fn rtt_samples_from_acks_held_past_max_ack_delay_can_be_skipped() {
+    let (before, after, skipped) = server_rtt_across_cuts(false, 1);
+    assert_eq!(skipped, 0);
+    assert!(
+        after > before + Duration::from_millis(100),
+        "the held ACK counts the outage as round trip time: {before:?} -> {after:?}"
+    );
+
+    let (before, after, skipped) = server_rtt_across_cuts(true, 1);
+    assert_eq!(skipped, 1);
+    assert!(
+        after < before + Duration::from_millis(10),
+        "the held ACK leaves the RTT alone: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn a_peer_that_always_holds_its_acks_still_updates_the_rtt_estimate() {
+    // Two held ACKs in a row: the second is not skipped, so the estimate takes it in.
+    let (before, after, skipped) = server_rtt_across_cuts(true, 2);
+    assert_eq!(skipped, 1);
+    assert!(
+        after > before + Duration::from_millis(100),
+        "the second held ACK reaches the estimate: {before:?} -> {after:?}"
+    );
+}
+
+/// The server pings once and the client's delayed ACK goes out `late` after the ping arrived.
+/// Returns the server's skipped sample count and its smoothed RTT before and after.
+fn server_rtt_with_ack_sent_late(late: Duration) -> (u64, Duration, Duration) {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.skip_rtt_samples_with_long_ack_delay(true);
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (_, server_ch) = pair.connect();
+    pair.drive();
+    let before = pair.server_conn_mut(server_ch).stats().path.rtt;
+
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.time += late;
+    pair.drive();
+    let stats = pair.server_conn_mut(server_ch).stats();
+    (stats.path.rtt_samples_skipped, before, stats.path.rtt)
+}
+
+#[test]
+fn acks_a_little_past_max_ack_delay_keep_their_rtt_samples() {
+    // A late ACK timer reports slightly more than the client's 25 ms limit. The 2 ms past the
+    // limit count as round trip time, which moves the estimate.
+    let (skipped, before, after) = server_rtt_with_ack_sent_late(Duration::from_millis(27));
+    assert_eq!(skipped, 0);
+    assert_ne!(after, before, "the late ACK gave an RTT sample");
+}

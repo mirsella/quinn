@@ -155,6 +155,10 @@ pub struct PathStats {
     pub lost_plpmtud_probes: u64,
     /// The number of times a black hole was detected in the path
     pub black_holes_detected: u64,
+    /// RTT samples left out because the peer reported holding its ACK longer than its
+    /// `max_ack_delay` plus the probe timeout (see
+    /// `TransportConfig::skip_rtt_samples_with_long_ack_delay`)
+    pub rtt_samples_skipped: u64,
     /// Largest UDP payload size the path currently supports
     pub current_mtu: u16,
 }

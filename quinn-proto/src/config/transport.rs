@@ -39,6 +39,7 @@ pub struct TransportConfig {
     pub(crate) initial_mtu: u16,
     pub(crate) min_mtu: u16,
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
+    pub(crate) skip_rtt_samples_with_long_ack_delay: bool,
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
 
@@ -237,6 +238,32 @@ impl TransportConfig {
         self
     }
 
+    /// Whether to leave out RTT samples from ACKs whose reported ACK delay exceeds the peer's
+    /// `max_ack_delay` by more than the current probe timeout
+    ///
+    /// A peer that sends nothing for longer than its `max_ack_delay`, for example because the
+    /// path was down in both directions, reports the time it held the ACK, and RFC 9002 caps the
+    /// delay subtracted from the sample at `max_ack_delay`. The sample then counts the outage as
+    /// round trip time: it inflates the smoothed RTT, the loss detection delay and the probe
+    /// timeout just when the path has come back, and packets sent before the outage are not
+    /// declared lost until a probe timeout fires. With this set, such samples are skipped and
+    /// counted in [`PathStats::rtt_samples_skipped`](crate::PathStats::rtt_samples_skipped).
+    /// The ACK itself is still processed. Delays a little over `max_ack_delay`, which peers
+    /// report whenever their ACK timer fires late, stay in the estimate.
+    ///
+    /// A sample is skipped when the reported delay exceeds `max_ack_delay` plus the probe
+    /// timeout before this ACK. That timeout already contains `max_ack_delay`, so the effective
+    /// threshold is `smoothed_rtt + max(4 * rttvar, 1 ms) + 2 * max_ack_delay`. A sample is never
+    /// skipped right after a skipped one, so a peer that always reports long delays still
+    /// updates the estimate on every second sample.
+    ///
+    /// This departs from RFC 9002 §5.3, which counts any ACK delay beyond `max_ack_delay`, such
+    /// as the loss of earlier ACKs, as path delay. Defaults to `false`.
+    pub fn skip_rtt_samples_with_long_ack_delay(&mut self, value: bool) -> &mut Self {
+        self.skip_rtt_samples_with_long_ack_delay = value;
+        self
+    }
+
     /// Specifies the ACK frequency config (see [`AckFrequencyConfig`] for details)
     ///
     /// The provided configuration will be ignored if the peer does not support the acknowledgement
@@ -385,6 +412,7 @@ impl Default for TransportConfig {
             initial_mtu: INITIAL_MTU,
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
+            skip_rtt_samples_with_long_ack_delay: false,
             pad_to_mtu: false,
             ack_frequency_config: None,
 
@@ -422,6 +450,7 @@ impl fmt::Debug for TransportConfig {
             initial_mtu,
             min_mtu,
             mtu_discovery_config,
+            skip_rtt_samples_with_long_ack_delay,
             pad_to_mtu,
             ack_frequency_config,
             persistent_congestion_threshold,
@@ -451,6 +480,10 @@ impl fmt::Debug for TransportConfig {
             .field("initial_mtu", initial_mtu)
             .field("min_mtu", min_mtu)
             .field("mtu_discovery_config", mtu_discovery_config)
+            .field(
+                "skip_rtt_samples_with_long_ack_delay",
+                skip_rtt_samples_with_long_ack_delay,
+            )
             .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)
             .field(

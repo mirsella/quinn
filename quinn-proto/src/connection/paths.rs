@@ -39,6 +39,9 @@ pub(super) struct PathData {
     ///
     /// Used in persistent congestion determination.
     pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
+    /// Whether the last RTT sample on this path was skipped because the peer held its ACK
+    /// across an outage
+    pub(super) skipped_last_rtt_sample: bool,
     pub(super) in_flight: InFlight,
     /// Number of the first packet sent on this path
     ///
@@ -99,6 +102,7 @@ impl PathData {
                     },
                 ),
             first_packet_after_rtt_sample: None,
+            skipped_last_rtt_sample: false,
             in_flight: InFlight::new(),
             first_packet: None,
             #[cfg(feature = "qlog")]
@@ -128,6 +132,8 @@ impl PathData {
             total_recvd: 0,
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
+            // Kept with the estimator it describes.
+            skipped_last_rtt_sample: prev.skipped_last_rtt_sample,
             in_flight: InFlight::new(),
             first_packet: None,
             #[cfg(feature = "qlog")]
