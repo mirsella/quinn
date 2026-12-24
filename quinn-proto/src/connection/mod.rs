@@ -3094,7 +3094,9 @@ impl Connection {
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
         // Note that the congestion window will not grow until validation terminates. Helps mitigate
         // amplification attacks performed by spoofing source addresses.
-        let mut new_path = if remote.is_ipv4() && remote.ip() == self.path.remote.ip() {
+        // A dual-stack socket reports IPv4 peers as IPv4-mapped IPv6 addresses.
+        let is_ipv4 = remote.ip().to_canonical().is_ipv4();
+        let mut new_path = if is_ipv4 && remote.ip() == self.path.remote.ip() {
             PathData::from_previous(remote, &self.path, self.path_counter, now)
         } else {
             let peer_max_udp_payload_size =

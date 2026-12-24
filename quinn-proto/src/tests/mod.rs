@@ -1695,6 +1695,41 @@ fn migration() {
     );
 }
 
+/// A server on a dual-stack socket sees IPv4 clients under IPv4-mapped addresses. A NAT that gives
+/// such a client a new port must not cost the connection what it knows about the path.
+#[test]
+fn rebinding_of_an_ipv4_mapped_client_keeps_path_state() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(40);
+    let mut client_addr = || {
+        SocketAddr::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+            CLIENT_PORTS.lock().unwrap().next().unwrap(),
+        )
+    };
+    pair.client.addr = client_addr();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let rtt = pair.server_conn_mut(server_ch).rtt();
+    assert_eq!(
+        usize::from(pair.server_conn_mut(server_ch).path_mtu()),
+        DEFAULT_MTU
+    );
+
+    pair.client.addr = client_addr();
+    pair.client_conn_mut(client_ch).ping();
+    while pair.server_conn_mut(server_ch).remote_address() != pair.client.addr {
+        assert!(pair.step());
+    }
+
+    assert_eq!(pair.server_conn_mut(server_ch).rtt(), rtt);
+    assert_eq!(
+        usize::from(pair.server_conn_mut(server_ch).path_mtu()),
+        DEFAULT_MTU
+    );
+}
+
 fn test_flow_control(config: TransportConfig, window_size: usize) {
     let _guard = subscribe();
     let mut pair = Pair::new(
